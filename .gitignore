@@ -1,0 +1,18 @@
+# World Bank Global Findex micro data: downloaded automatically by the notebooks.
+# Not committed, because the World Bank terms of use do not allow redistribution.
+data/
+
+# Charts and tables recreated each time the notebooks run.
+outputs/
+
+# R and RStudio files
+.Rhistory
+.RData
+.Rproj.user/
+*.knit.md
+*.utf8.md
+Rplots.pdf
+
+# Jupyter and system files
+.ipynb_checkpoints/
+.DS_Store

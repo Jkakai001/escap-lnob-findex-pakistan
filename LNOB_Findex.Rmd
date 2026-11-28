@@ -1,0 +1,790 @@
+---
+title: "LNOB Algorithm in Action: Disaggregating Digital or Financial Inclusion Indicators with Global Findex 2025"
+subtitle: "Who is furthest behind in account ownership in Pakistan? (SDG 8.10.2)"
+output:
+  html_notebook:
+    toc: true
+    toc_float: true
+---
+
+<!--
+  How this notebook is organised
+  - It follows the steps of the ESCAP LNOB template, in the same order and with the same chunk names.
+  - Inside each chunk, the template's instructions come first, followed by my code and comments
+    explaining what I did at that step.
+  - Run it from the folder that contains this file, because all paths are relative. It creates:
+      data/raw/   - the Global Findex 2025 micro data and country-level file, downloaded from the World Bank
+      data/       - the processed analysis file (datause)
+      outputs/    - the LNOB tree images and summary tables
+-->
+
+In this notebook I use the World Bank's Global Findex 2025 micro data (fieldwork in 2024) to find who is
+furthest behind in account ownership in Pakistan. Account ownership is SDG indicator 8.10.2: having an
+account at a financial institution or a mobile money provider. I chose Pakistan because it is an ESCAP
+member with the lowest account ownership among ESCAP economies in the data, at about 27%. I disaggregate
+the indicator by five circumstances (sex, age group, education, income and urban or rural residence) using the
+ESCAP LNOB algorithm with the standard parameters given in the template.
+
+## Step 0: Prepare environment
+
+#### Install necessary packages (only need to run the first time, skip if all pkgs are installed)
+
+```{r install}
+# This section installs any of the five packages that are missing.
+if(! require("rpart")) install.packages("rpart")           # CART algorithm
+if(! require("rpart.plot")) install.packages("rpart.plot") # prp() tree plot
+if(! require("haven")) install.packages("haven")           # read Stata .dta files
+if(! require("dplyr")) install.packages("dplyr")           # data manipulation
+if(! require("tidyr")) install.packages("tidyr")           # data tidying
+```
+
+#### Loading packages
+
+```{r load packages}
+library(haven)
+library(dplyr)
+library(tidyr)
+library(rpart)
+library(rpart.plot)
+```
+
+## Step 1: Import data
+
+#### Read raw data
+
+```{r read data}
+rm(list = ls())
+
+#Download the latest edition of the Global Financial Inclusion (Global Findex) micro data from World Bank's repository in any format you wish. This is a rich data set with many variables on financial inclusion from 130+ countries. The sample for each country is small, on average 1,000 people.
+
+#Before starting to code, consider checking the methodology section in ESCAP LNOB Platform. Feel free to read the working paper that explains the methodology.
+
+#Import the survey data to your session in RStudio.
+
+#Sharing a few tips here: You will need only a handful of variables for this exercise. No need to read in the entire data set. Consider focusing on an SDG indicator such as bank account ownership (mobile or physical), internet access or mobile phone ownership. This will be your dependent variable, or as we say, "indicator". You will define this as a binary variable taking the values of 0 and 1.
+# The exercise is about exploring inequality in this indicator and identify the furthest behind in your selected country. You will do this by disaggregating your indicator with our LNOB algorithm. 
+#To do so,consider several socioeconomic and demographic variables such as age, sex, education, income, location etc. We call these variables "circumstances". It will be up to you to determine your circumstance list or your "disaggregation model". It is also up to you to process these circumstances. They can be binary, categorical or continuous variables. For instance, you can  have a variable called "Female" taking the values of 0 and 1. Or you can create a variable called "Sex" taking the values of "Male" and "Female".
+# Age variable can be a continuous variable or you can group it under three categories: Youth (15-24), Adults (25-64) and Older persons (65+). Just make sure that you remember the groups you are creating in each circumstance. This will be handy in the visualization later and it will help your audience to understand your work.
+
+# ---------------------------------------------------------------------------
+# 1a. Download the data from the World Bank
+# ---------------------------------------------------------------------------
+# I downloaded the Global Findex 2025 micro data from the World Bank Microdata Library:
+#   Study page : https://microdata.worldbank.org/catalog/7860
+#   Citation   : Development Research Group, Finance and Private Sector Development Unit,
+#                World Bank. The Global Findex Database 2025 (WLD_2024_FINDEX_v02_M).
+#                https://doi.org/10.48529/bk9n-8r43
+# This section downloads and unzips the file only if it is not already in data/raw,
+# so anyone can re-run the notebook from scratch.
+
+raw_dir  <- "data/raw"
+dta_file <- file.path(raw_dir, "findex_microdata_2025_labelled_update112425.dta")
+zip_file <- file.path(raw_dir, "WLD_2024_FINDEX_v02_M_STATA14.zip")
+zip_url  <- "https://microdata.worldbank.org/catalog/7860/download/351889/WLD_2024_FINDEX_v02_M_STATA14.zip"
+
+if (!file.exists(dta_file)) {
+  dir.create(raw_dir, recursive = TRUE, showWarnings = FALSE)
+  options(timeout = 600)                          # the zip is about 7 MB; allow slow connections
+  download.file(zip_url, zip_file, mode = "wb")
+  unzip(zip_file, exdir = raw_dir)
+}
+
+# ---------------------------------------------------------------------------
+# 1b. Import only the variables I need
+# ---------------------------------------------------------------------------
+# The file has 144,090 respondents from 141 economies and 199 variables. Following the tip
+# above, I read in only the columns used in this exercise:
+# - economy and economycode, the country name and ISO3 code
+# - wgt, the survey weight, which makes each country sample representative of adults 15+
+# - account, which is 1 if the person has an account at a financial institution or a mobile
+#   money account (account_fin and account_mob split this into the two types; I kept them
+#   for reference only)
+# - female (1 = female, 2 = male) and age in years
+# - educ (1 = primary or less, 2 = secondary, 3 = tertiary or more)
+# - inc_q, the within-country household income quintile (1 = poorest 20% to 5 = richest 20%)
+# - urbanicity (1 = rural, 2 = urban)
+# For the additional analysis at the end, I also read in a few variables that help explain
+# why people have no account:
+# - con1, owns a mobile phone; internet_use, used the internet in the past 3 months
+# - fin46, owns a national ID (asked only of adults aged 18+)
+# - fin11a to fin11f, the reasons given for not having an account at a financial institution:
+#   too far, fees too expensive, lack of documents, lack of money, a family member already
+#   has one, lack of trust
+# I checked these definitions in the World Bank's microdata codebook.
+findex_raw <- read_dta(dta_file,
+                       col_select = c(economy, economycode, wgt,
+                                      account, account_fin, account_mob,
+                                      female, age, educ, inc_q, urbanicity,
+                                      con1, internet_use, fin46,
+                                      fin11a, fin11b, fin11c, fin11d, fin11e, fin11f))
+
+cat("Global file:", nrow(findex_raw), "respondents in",
+    n_distinct(findex_raw$economycode), "economies\n")
+
+# I then kept only my selected country, Pakistan (ISO3 code "PAK").
+# I chose Pakistan because it is an ESCAP member with the lowest account ownership
+# among ESCAP economies in the Findex 2025 data.
+country_code <- "PAK"
+pak <- findex_raw %>% filter(economycode == country_code)
+cat("Pakistan sample:", nrow(pak), "respondents\n")
+
+# Finally, I looked at the value labels to see how each variable is coded.
+str(pak)
+```
+
+## Step 2: Generate variables
+
+#### Indicator
+
+```{r generate indicator}
+
+#(5) Generate the indicator variable for your selected country. And validate  the country average. You will need to bring in the weights. Did you get the correct number as World Bank reports online? Your indicator should not have any missing observations.
+
+#You can filter out all other countries in the micro data, if you like.
+
+# This section creates the indicator and checks it against the World Bank's published figure.
+#
+# Indicator: account ownership, coded 0/1.
+# In the micro data, `account` = 1 ("Yes") and 0 ("No / Don't know / Refused").
+# I used as.numeric() to drop the Stata labels, so rpart sees a plain 0/1 variable.
+# I also renamed the survey weight to SampleWeight, which the CART code in Step 3 expects.
+pak <- pak %>%
+  mutate(Account      = as.numeric(account),
+         SampleWeight = as.numeric(wgt))
+
+# Check 1: the indicator has no missing values and only takes the values 0 and 1.
+stopifnot(!anyNA(pak$Account), all(pak$Account %in% c(0, 1)))
+table(Account = pak$Account, useNA = "ifany")
+
+# Check 2: I compared my weighted national average with the figure the World Bank publishes
+# (Global Findex Database 2025, country-level file, indicator "account_t_d", Pakistan, 2024).
+# The file is published at https://www.worldbank.org/en/publication/globalfindex/download-data.
+# This section downloads it into data/raw only if it is not already there.
+wb_file <- file.path(raw_dir, "GlobalFindexDatabase2025.csv")
+wb_url  <- "https://thedocs.worldbank.org/en/doc/be6615202d1f08a25855c8ac2d615122-0050012025/related/GlobalFindexDatabase2025.csv"
+if (!file.exists(wb_file)) download.file(wb_url, wb_file, mode = "wb")
+
+wb_official <- read.csv(wb_file) %>%
+  filter(codewb == country_code, year == 2024, group == "all") %>%
+  pull(account_t_d)
+
+my_estimate       <- weighted.mean(pak$Account, w = pak$SampleWeight)   # weighted mean
+unweighted_simple <- mean(pak$Account)                                  # for comparison only
+
+cat(sprintf("Account ownership, Pakistan 2024 (weighted, my estimate): %.2f%%\n", 100 * my_estimate))
+cat(sprintf("Account ownership, Pakistan 2024 (World Bank published) : %.2f%%\n", 100 * wb_official))
+cat(sprintf("Unweighted sample mean, to show why weights matter       : %.2f%%\n", 100 * unweighted_simple))
+stopifnot(abs(my_estimate - wb_official) < 0.0005)   # must match to 0.05 percentage points
+
+# Check 3: the published gender gap (women 11.9%, men 42.3%) also comes out the same.
+pak %>%
+  group_by(Sex = as_factor(female)) %>%
+  summarise(n = n(), AccountOwnership_pct = round(100 * weighted.mean(Account, SampleWeight), 1))
+```
+
+#### Circumstances
+
+```{r generate circumstances}
+#(6) Process the circumstance variables here. You can do as many as you like. We recommend using age, sex, education and residence (urban/rural) at a minimum. There should not be any missing observation in your circumstances.
+
+# This section creates the five circumstances: the four recommended above (sex, age,
+# education, residence) plus income. I turned each one into a labelled factor, so the tree
+# shows readable group names (for example "Sex = Female") instead of numeric codes.
+#
+# The groups I created:
+# - Sex (from female): Male and Female.
+# - AgeGroup (from age): 15-24 youth, 25-64 adults and 65+ older persons.
+# - Education (from educ): Primary or less, Secondary and Tertiary.
+# - Income (from inc_q): the five within-country household income quintiles, from Poorest20 to Richest20.
+# - Residence (from urbanicity): Rural and Urban.
+#
+# Notes on these choices:
+# * Sex, AgeGroup, Education and Residence are unordered factors, so CART may group any
+#   categories together (for example 15-24 with 65+).
+# * I made Income an ORDERED factor, so CART can only split it at a threshold
+#   (for example "poorest 40%" vs "richest 60%"). This respects the income ranking.
+# * Pakistan has only 24 respondents aged 65+. That is below the minimum node size of 90
+#   (see Step 3), so this group can never be its own leaf. It is merged with another
+#   age group whenever AgeGroup is used.
+
+pak <- pak %>%
+  mutate(
+    Sex       = factor(as.numeric(female), levels = c(2, 1), labels = c("Male", "Female")),
+    AgeGroup  = cut(as.numeric(age), breaks = c(14, 24, 64, Inf),
+                    labels = c("15-24", "25-64", "65+")),
+    Education = factor(as.numeric(educ), levels = 1:3,
+                       labels = c("Primary or less", "Secondary", "Tertiary")),
+    Income    = factor(as.numeric(inc_q), levels = 1:5, ordered = TRUE,
+                       labels = c("Poorest20", "Second20", "Middle20", "Fourth20", "Richest20")),
+    Residence = factor(as.numeric(urbanicity), levels = c(1, 2), labels = c("Rural", "Urban"))
+  )
+
+# Next, I counted missing values in the indicator and each circumstance.
+circumstance_vars <- c("Sex", "AgeGroup", "Education", "Income", "Residence")
+colSums(is.na(pak[, c("Account", circumstance_vars)]))
+
+# One respondent has no education value (recorded as "don't know/refused"). I dropped that
+# record, which leaves 999 respondents. Losing 1 of 1,000 has almost no effect on the
+# national estimate, as the check below shows.
+datause <- pak %>%
+  select(Account, all_of(circumstance_vars), SampleWeight) %>%
+  tidyr::drop_na()
+
+stopifnot(!anyNA(datause))
+cat("Final analysis sample (datause):", nrow(datause), "respondents\n")
+cat(sprintf("Weighted account ownership in datause: %.2f%% (full sample: %.2f%%)\n",
+            100 * weighted.mean(datause$Account, datause$SampleWeight), 100 * my_estimate))
+
+# Before running the tree, I made a weighted table of account ownership for every group of
+# every circumstance. It helps to read the tree and to spot groups with very few respondents.
+describe_one <- function(var) {
+  datause %>%
+    group_by(Group = .data[[var]]) %>%
+    summarise(n = n(),
+              PopShare_pct  = sum(SampleWeight),
+              Account_pct   = 100 * weighted.mean(Account, SampleWeight),
+              .groups = "drop") %>%
+    mutate(PopShare_pct = round(100 * PopShare_pct / sum(datause$SampleWeight), 1),
+           Account_pct  = round(Account_pct, 1),
+           Circumstance = var, Group = as.character(Group)) %>%
+    select(Circumstance, Group, n, PopShare_pct, Account_pct)
+}
+descriptives <- bind_rows(lapply(circumstance_vars, describe_one))
+descriptives
+
+# I saved the processed analysis file and the table.
+dir.create("outputs", showWarnings = FALSE)
+write.csv(datause, "data/datause_pakistan_account.csv", row.names = FALSE)
+write.csv(descriptives, "outputs/descriptives_by_circumstance.csv", row.names = FALSE)
+```
+
+## Step 3: Run CART
+
+```{r set parameters}
+#Once you process your indicator and circumstances above, you are ready to run the ESCAP LNOB algorithm which is based on Classification and Regression Tree (CART) analysis.
+# Its key parameters are shared below for a "standard analysis".
+
+#Just make sure that you call your final clean processed data frame "datause". The code below assumes so. Another tip: we usually define the weight as "SampleWeight". If your weight has a different name, you'll get an error on line 92 below. Feel free to change it.
+
+#And No need to worry about these parameters. Take them as given but feel free to change them to see how the tree changes. This is optional and if you have time.
+
+## Define parameters of CART (can be modified to conduct sensitivity analysis)
+
+treemethod <- "anova"       # splitting criterion = analysis of variance (ANOVA)
+cp_chosen <- 1              # complexity parameter constant
+minb_chosen <- 0.09     # minimum splitting criteria = 9 per cent (relative criterion)
+min_node <- max(49, nrow(datause) * minb_chosen)   # minimum number of observations in a node = 49 (absolute criterion).
+
+indicator <- "Account" # account ownership, 0/1 (SDG 8.10.2)
+
+circumstances <- c("Sex", "AgeGroup", "Education", "Income", "Residence") # my disaggregation model
+
+formula_string <- paste(indicator, paste(circumstances, collapse=" + "), sep=" ~ ") #this is the model specification
+title_string <- paste(indicator, paste(circumstances, collapse=" + "), sep=" ~ ") #this is the title of the plot
+
+# I kept the standard parameters. For Pakistan (n = 999) they mean:
+#   min_node = max(49, 999 * 0.09) = 89.91, so every leaf holds at least 90 respondents (about 9% of the sample)
+#   minsplit = 2 * min_node, so a node needs about 180 respondents before it can be split
+#   cp = 1/999, a very small complexity cost; in practice the node-size rules stop the tree growing
+#   maxdepth = 6, at most 6 levels of splits
+cat("Model:", formula_string, "\nMinimum node size:", round(min_node, 2), "\n")
+```
+
+```{r run}
+## Run CART
+set.seed(2025)   # rpart's internal cross-validation is random; a fixed seed makes the cp table reproducible
+                 # (the tree itself does not depend on it)
+treefit <- rpart(as.formula(formula_string),
+                 data = datause,  weights = SampleWeight,
+                 method = treemethod,
+                 control = rpart.control(cp= cp_chosen/nrow(datause), maxdepth = 6,
+                                         minbucket = min_node, minsplit = 2 * min_node))
+
+#summary(treefit)
+print(treefit) 
+
+## Plot CART
+# How to read the plot:
+#   Each box shows the weighted share of adults with an account (0.27 = 27%).
+#   Below each box: n = unweighted number of respondents in the group, and the group's
+#   share of the WEIGHTED adult population (rpart uses the weights when computing it).
+#   Colour scale: red = furthest behind, green = furthest ahead.
+lnob_plot <- function() {
+prp(treefit, main = title_string, sub = NULL,
+    type = 4, fallen = T, branch = .3, round = 0, leaf.round = 9,
+    clip.right.labs = F, under.cex = 1,
+    faclen = 0, varlen = 0,                  # show full circumstance and group names
+    box.palette = "RdYlGn",
+    prefix = paste(indicator, "\n"), branch.col = "gray", branch.lwd = 2,
+    extra = 101, under = T, lt = " < ", ge = " >= ", cex.main = 1.0, cex.sub = 0.7)
+}
+lnob_plot()
+
+# I also saved a high-resolution copy of the tree for the one-pager.
+png("outputs/LNOB_tree_Pakistan_account.png", width = 3000, height = 1900, res = 250)
+lnob_plot()
+invisible(dev.off())
+```
+
+#### Reading the tree: Differences between the furthest behind and furthest ahead 
+
+The `prp()` plot gives unweighted counts. To read the result precisely, I listed every leaf (final
+group) with its **weighted** population share and account ownership. The furthest behind group is the
+leaf with the lowest account ownership.The furthest ahead group is the leaf with the highest.
+
+```{r leaf summary}
+# This section turns the tree into a table, with one row per final group.
+#
+# First, I assigned each respondent to their leaf. rpart stores this in treefit$where.
+datause$leaf <- treefit$frame$yval[treefit$where]        # leaf mean (helper)
+datause$node <- as.integer(rownames(treefit$frame))[treefit$where]
+
+# Then I wrote a readable description of each leaf from the splits that lead to it.
+leaf_paths <- path.rpart(treefit, nodes = unique(datause$node), print.it = FALSE)
+# If a circumstance is split more than once on the way down (for example Income twice), the leaf
+# holds only the categories that meet ALL of those conditions. Example:
+#   "Income=Poorest20,Second20,Middle20" then "Income=Middle20,Fourth20,Richest20"  ->  "Income=Middle20"
+# So for each circumstance I keep the categories common to every condition on the path.
+# (All my circumstances are factors, so every condition has the form "Variable=cat1,cat2,...".)
+clean_path <- function(p) {
+  conds <- p[-1]                                         # drop "root"
+  vars  <- sub("=.*$", "", conds)                        # circumstance name in each condition
+  cats  <- strsplit(sub("^[^=]*=", "", conds), ",")      # categories allowed by each condition
+  out   <- sapply(unique(vars), function(v) {
+    allowed <- Reduce(intersect, cats[vars == v])        # categories meeting every condition
+    paste0(v, "=", paste(allowed, collapse = ","))
+  })
+  paste(out, collapse = " & ")
+}
+leaf_label <- sapply(leaf_paths, clean_path)
+
+# Each group is small, so I added an approximate 95% confidence interval for each leaf: a Wilson
+# interval using Kish's effective sample size n_eff = (sum w)^2 / sum(w^2), which allows for
+# unequal weights. It ignores the survey's clustering and stratification, so the true uncertainty
+# is somewhat larger.
+wilson_ci <- function(p, n, z = 1.96) {
+  centre <- (p + z^2 / (2 * n)) / (1 + z^2 / n)
+  half   <- z * sqrt(p * (1 - p) / n + z^2 / (4 * n^2)) / (1 + z^2 / n)
+  c(centre - half, centre + half)
+}
+
+leaf_table <- datause %>%
+  group_by(node) %>%
+  summarise(n_unweighted   = n(),
+            n_with_account = sum(Account),
+            sample_share   = round(100 * n() / nrow(datause), 1),
+            pop_share_wt   = round(100 * sum(SampleWeight) / sum(datause$SampleWeight), 1),
+            p              = weighted.mean(Account, SampleWeight),
+            n_eff          = sum(SampleWeight)^2 / sum(SampleWeight^2),
+            .groups = "drop") %>%
+  rowwise() %>%
+  mutate(CI95_low  = round(100 * wilson_ci(p, n_eff)[1], 1),
+         CI95_high = round(100 * wilson_ci(p, n_eff)[2], 1)) %>%
+  ungroup() %>%
+  mutate(Account_pct = round(100 * p, 1),
+         Group = leaf_label[as.character(node)]) %>%
+  arrange(Account_pct) %>%
+  mutate(Position = case_when(row_number() == 1 ~ "FURTHEST BEHIND",
+                              row_number() == n() ~ "FURTHEST AHEAD",
+                              TRUE ~ "")) %>%
+  select(Position, Group, Account_pct, CI95_low, CI95_high,
+         n_unweighted, n_with_account, sample_share, pop_share_wt, node)
+
+national <- 100 * weighted.mean(datause$Account, datause$SampleWeight)
+cat(sprintf("National average: %.1f%%\n", national))
+leaf_table
+write.csv(leaf_table, "outputs/LNOB_tree_leaves_Pakistan_account.csv", row.names = FALSE)
+
+# Finally, I measured the gap between the furthest ahead and furthest behind groups.
+cat(sprintf("Gap between furthest ahead and furthest behind: %.1f percentage points (%.0f times higher)\n",
+            max(leaf_table$Account_pct) - min(leaf_table$Account_pct),
+            max(leaf_table$Account_pct) / min(leaf_table$Account_pct)))
+```
+
+#### Which circumstances matter most? 
+
+`rpart` reports a variable importance score.The total reduction in (weighted) squared error that a
+circumstance produces, as the main split and as a surrogate. I rescaled the scores to sum to 100.
+
+I also computed ESCAP's dissimilarity index (D-index), following the ESCAP working paper by Savic and
+Wang (2020), *Leaving no one behind: A methodology to identify those furthest behind in accessing
+opportunities in Asia and the Pacific*, section 6.1:
+
+$$D = \frac{1}{2\bar{p}} \sum_{i=1}^{n} \beta_i \, |p_i - \bar{p}|$$
+
+where $\beta_i$ is the weighted population share of group $i$, $p_i$ is account ownership in group $i$
+and $\bar{p}$ is the national average. D runs from 0 (every group has the same rate) to 1 (all access is
+held by one group). It can be read as the share of all accounts that would have to be redistributed
+between groups to make coverage equal.
+
+In the working paper, the groups are **all combinations of the circumstances** (for example, 2 wealth
+groups × 2 residence groups × 4 education groups = 16 groups), with simple two-way groupings such as
+bottom 40% / top 60% for wealth and primary or less / secondary or higher for education. I followed
+that approach: Sex (2) × Age (15-24, 25+) × Education (2) × Income (bottom 40%, top 60%) × Residence (2)
+gives 32 groups. For comparison, I also computed the D-index across the tree's 7 final groups.
+
+```{r importance}
+# This section ranks the circumstances and computes the D-index.
+importance <- round(100 * treefit$variable.importance / sum(treefit$variable.importance), 1)
+importance
+# plot_shares() draws a horizontal bar chart of percentages. It widens the left margin so the
+# circumstance names are not cut off, and writes each value at the end of its bar.
+plot_shares <- function(values, title, xlab, colour) {
+  old_par <- par(mar = c(5, 9, 4, 3))       # margins in lines of text: bottom, left, top, right
+  on.exit(par(old_par))                      # put the default margins back afterwards
+  values <- rev(values)                      # largest bar at the top
+  bars <- barplot(values, horiz = TRUE, las = 1, col = colour, border = NA,
+                  xlim = c(0, max(values) * 1.15), main = title, xlab = xlab, font.lab = 2)
+  text(values, bars, labels = paste0(values, "%"), pos = 4, cex = 0.9)
+}
+
+plot_shares(importance, "Relative importance of circumstances (%)",
+            "Share of total importance (%)", "steelblue")
+
+# I wrote the D-index as a function, because I reuse it for the Shapley decomposition and the
+# separate trees below. It takes a grouping of respondents, the 0/1 indicator and the weights.
+d_index <- function(group, y, w) {
+  p_bar  <- weighted.mean(y, w)                              # national average
+  beta_i <- tapply(w, group, sum) / sum(w)                   # weighted population share of each group
+  p_i    <- tapply(y * w, group, sum) / tapply(w, group, sum)    # weighted access rate in each group
+  sum(beta_i * abs(p_i - p_bar)) / (2 * p_bar)
+}
+
+# The two-way groupings used for the D-index, as in the ESCAP working paper.
+d_groups <- datause %>%
+  transmute(Sex,
+            Age       = ifelse(AgeGroup == "15-24", "15-24", "25+"),
+            Education = ifelse(Education == "Primary or less", "Primary or less", "Secondary or higher"),
+            Income    = ifelse(as.integer(Income) <= 2, "Bottom 40%", "Top 60%"),
+            Residence)
+d_circumstances <- names(d_groups)
+
+# D_for() gives the D-index for any set of circumstances: the groups are all combinations of
+# their categories. With no circumstances there is only one group, so D = 0.
+D_for <- function(vars, y = datause$Account) {
+  if (length(vars) == 0) return(0)
+  d_index(interaction(d_groups[vars], drop = TRUE), y, datause$SampleWeight)
+}
+
+D_index <- D_for(d_circumstances)
+cat(sprintf("D-index (ESCAP method, %d groups): %.3f\n",
+            nlevels(interaction(d_groups, drop = TRUE)), D_index))
+
+# For comparison: the D-index across the 7 final groups of the LNOB tree.
+D_tree <- d_index(treefit$where, datause$Account, datause$SampleWeight)
+cat(sprintf("D-index across the tree's final groups: %.3f\n", D_tree))
+```
+
+#### Sensitivity check 
+
+As the template suggests, I changed the minimum node size to see whether the conclusion holds.
+
+```{r sensitivity}
+# This section re-runs the tree with smaller and larger minimum node sizes (5%, 7%, 9%, 12%)
+# and reports the first split and the furthest behind group each time.
+sensitivity <- lapply(c(0.05, 0.07, 0.09, 0.12), function(mb) {
+  mn  <- max(49, nrow(datause) * mb)
+  fit <- rpart(as.formula(formula_string), data = datause, weights = SampleWeight, method = "anova",
+               control = rpart.control(cp = 1 / nrow(datause), maxdepth = 6,
+                                       minbucket = mn, minsplit = 2 * mn))
+  leaves <- fit$frame[fit$frame$var == "<leaf>", ]
+  worst  <- rownames(leaves)[which.min(leaves$yval)]
+  data.frame(min_share = mb, min_node = round(mn), n_leaves = nrow(leaves),
+             first_split = as.character(fit$frame$var[1]),
+             furthest_behind = clean_path(path.rpart(fit, as.integer(worst), print.it = FALSE)[[1]]),
+             Account_pct = round(100 * min(leaves$yval), 1))
+})
+do.call(rbind, sensitivity)
+```
+
+#### Which circumstances explain the inequality? Shapley decomposition of the D-index
+
+The variable importance above shows which circumstances the tree uses most. A Shapley decomposition
+answers a slightly different question: **how much of the inequality (the D-index) does each
+circumstance account for?** ESCAP uses it to rank the drivers of inequality.
+
+I followed section 6.2 of the ESCAP working paper (Savic and Wang, 2020), which uses the Shapley
+decomposition (Shorrocks, 2013). The contribution of circumstance A is
+
+$$D_A = \sum_{S \subseteq N \setminus \{A\}} \frac{|S|!\,(n-|S|-1)!}{n!} \left[ D(S \cup \{A\}) - D(S) \right], \qquad M_A = \frac{D_A}{D(N)}$$
+
+where $N$ is the set of all $n$ circumstances and $D(S)$ is the D-index computed with only the
+circumstances in $S$. In other words, it is the average increase in the D-index when A is added, over
+every order in which the circumstances could be added. The contributions $M_A$ add up to 100%.
+
+```{r shapley}
+# This section computes the Shapley decomposition of the D-index.
+
+# First, I computed the D-index for every subset of the five circumstances (2^5 = 32 subsets),
+# using D_for() from the D-index section. The empty set has D = 0.
+subset_key <- function(vars) paste0("S:", paste(sort(vars), collapse = "+"))
+all_subsets <- unlist(lapply(0:length(d_circumstances),
+                             function(k) combn(d_circumstances, k, simplify = FALSE)),
+                      recursive = FALSE)
+D_subset <- sapply(all_subsets, D_for)
+names(D_subset) <- sapply(all_subsets, subset_key)
+
+# Then the Shapley value of each circumstance v: the weighted average of D(S + v) - D(S) over
+# every set S of the other circumstances. The weight |S|! (n - |S| - 1)! / n! counts how many
+# orderings add v right after the circumstances in S.
+n_circ <- length(d_circumstances)
+shapley <- sapply(d_circumstances, function(v) {
+  others <- setdiff(d_circumstances, v)
+  subsets_without_v <- unlist(lapply(0:length(others),
+                                     function(k) combn(others, k, simplify = FALSE)),
+                              recursive = FALSE)
+  sum(sapply(subsets_without_v, function(S) {
+    weight <- factorial(length(S)) * factorial(n_circ - length(S) - 1) / factorial(n_circ)
+    weight * (D_subset[subset_key(c(S, v))] - D_subset[subset_key(S)])
+  }))
+})
+
+# Check: the Shapley values must add up to the D-index with all five circumstances.
+stopifnot(abs(sum(shapley) - D_index) < 1e-8)
+
+shapley_table <- data.frame(Circumstance   = names(shapley),
+                            Shapley_value  = round(shapley, 4),
+                            Share_of_D_pct = round(100 * shapley / sum(shapley), 1),
+                            row.names = NULL)
+shapley_table <- shapley_table[order(-shapley_table$Share_of_D_pct), ]
+shapley_table
+write.csv(shapley_table, "outputs/shapley_decomposition_D_index.csv", row.names = FALSE)
+
+plot_shares(setNames(shapley_table$Share_of_D_pct, shapley_table$Circumstance),
+            "Share of inequality (D-index) by circumstance (%)",
+            "Shapley share of the D-index (%)", "darkorange")
+```
+
+#### Why are the furthest behind excluded? Phones, ID and reasons for no account 
+
+The tree shows who is furthest behind, but not why. The Findex survey also asks about mobile phone
+ownership, internet use and national ID ownership, and it asks people without an account at a
+financial institution why they don't have one. I compared the furthest behind group with all other
+adults on these questions. Each group is small (125 young women), so I treat the differences as
+indications rather than precise estimates.
+
+```{r barriers}
+# This section profiles the furthest behind group on likely barriers to having an account.
+
+# First, I put the respondents' leaf (from the main tree) back next to the extra variables.
+# datause was made from pak by dropping the one respondent with missing education, so I apply
+# the same filter to pak and check that the rows line up.
+keep    <- complete.cases(pak[, c("Account", circumstance_vars, "SampleWeight")])
+pak_use <- pak[keep, ]
+stopifnot(nrow(pak_use) == nrow(datause), all(pak_use$Account == datause$Account))
+pak_use$node <- datause$node
+
+# The furthest behind group is the first row of leaf_table (the lowest account ownership).
+behind_node  <- leaf_table$node[1]
+behind_label <- leaf_table$Group[1]
+pak_use <- pak_use %>%
+  mutate(Group = ifelse(node == behind_node, paste("Furthest behind:", behind_label),
+                        "All other adults"))
+
+# Survey answers are coded 1 = Yes, 2 = No, 3 = Don't know, 4 = Refused. I count only "Yes".
+is_yes <- function(x) as.numeric(as.numeric(x) == 1)
+
+# Access to a phone, the internet and an ID. The ID question was asked only of adults aged 18+
+# (Pakistan's national identity card, the CNIC, is issued from age 18), so the ID share is
+# among adults aged 18+.
+access_profile <- pak_use %>%
+  group_by(Group) %>%
+  summarise(n                = n(),
+            Owns_phone_pct   = round(100 * weighted.mean(is_yes(con1), SampleWeight), 1),
+            Uses_internet_pct = round(100 * weighted.mean(as.numeric(internet_use), SampleWeight), 1),
+            n_aged_18plus    = sum(!is.na(fin46)),
+            Has_ID_pct_18plus = round(100 * weighted.mean(is_yes(fin46), SampleWeight, na.rm = TRUE), 1),
+            .groups = "drop")
+access_profile
+
+# Reasons for not having an account, among people with no account of any kind.
+# A person could give more than one reason, so the shares do not add up to 100.
+reasons_profile <- pak_use %>%
+  filter(Account == 0, !is.na(fin11a)) %>%
+  group_by(Group) %>%
+  summarise(n                  = n(),
+            Too_far_pct        = round(100 * weighted.mean(is_yes(fin11a), SampleWeight), 1),
+            Fees_too_high_pct  = round(100 * weighted.mean(is_yes(fin11b), SampleWeight), 1),
+            No_documents_pct   = round(100 * weighted.mean(is_yes(fin11c), SampleWeight), 1),
+            Not_enough_money_pct = round(100 * weighted.mean(is_yes(fin11d), SampleWeight), 1),
+            Family_has_one_pct = round(100 * weighted.mean(is_yes(fin11e), SampleWeight), 1),
+            No_trust_pct       = round(100 * weighted.mean(is_yes(fin11f), SampleWeight), 1),
+            .groups = "drop")
+reasons_profile
+
+write.csv(access_profile, "outputs/barriers_access_profile.csv", row.names = FALSE)
+write.csv(reasons_profile, "outputs/barriers_reasons_no_account.csv", row.names = FALSE)
+```
+
+#### Bank accounts and mobile money separately 
+
+My indicator combines two kinds of account. Because the barriers to each are different (for example,
+mobile money needs a phone), I ran the same LNOB tree separately for an account at a financial
+institution (`account_fin`) and for a mobile money account (`account_mob`), with the same circumstances
+and parameters.
+
+```{r separate trees}
+# This section runs the LNOB tree for each type of account.
+
+# First, I checked both national averages against the World Bank's published figures
+# (fiaccount_t_d and mobileaccount_t_d in the country-level file).
+wb_types <- read.csv(wb_file) %>%
+  filter(codewb == country_code, year == 2024, group == "all")
+cat(sprintf("Financial institution account: my estimate %.2f%%, World Bank %.2f%%\n",
+            100 * weighted.mean(as.numeric(pak$account_fin), pak$SampleWeight),
+            100 * wb_types$fiaccount_t_d))
+cat(sprintf("Mobile money account         : my estimate %.2f%%, World Bank %.2f%%\n",
+            100 * weighted.mean(as.numeric(pak$account_mob), pak$SampleWeight),
+            100 * wb_types$mobileaccount_t_d))
+
+# The analysis data for each tree: datause plus the account type, from the same 999 respondents.
+datause_types <- datause %>%
+  mutate(Account_fin = as.numeric(pak_use$account_fin),
+         Account_mob = as.numeric(pak_use$account_mob))
+
+# run_type_tree() fits the tree for one account type, plots it in the template's style,
+# saves the image and returns the furthest behind and furthest ahead groups.
+run_type_tree <- function(y, label, file) {
+  formula_y <- paste(y, paste(circumstances, collapse = " + "), sep = " ~ ")
+  fit <- rpart(as.formula(formula_y), data = datause_types, weights = SampleWeight,
+               method = treemethod,
+               control = rpart.control(cp = cp_chosen / nrow(datause_types), maxdepth = 6,
+                                       minbucket = min_node, minsplit = 2 * min_node))
+  draw <- function() {
+    # The title goes on two lines (account type, then the model) so it fits the plot width.
+    prp(fit, main = paste0(label, "\n", formula_y), sub = NULL,
+        type = 4, fallen = T, branch = .3, round = 0, leaf.round = 9,
+        clip.right.labs = F, under.cex = 1, faclen = 0, varlen = 0,
+        box.palette = "RdYlGn",
+        prefix = paste(y, "\n"), branch.col = "gray", branch.lwd = 2,
+        extra = 101, under = T, lt = " < ", ge = " >= ", cex.main = 1.0, cex.sub = 0.7)
+  }
+  draw()
+  png(file, width = 3000, height = 1900, res = 250); draw(); invisible(dev.off())
+
+  leaves <- fit$frame[fit$frame$var == "<leaf>", ]
+  worst  <- rownames(leaves)[which.min(leaves$yval)]
+  best   <- rownames(leaves)[which.max(leaves$yval)]
+  data.frame(Account_type    = label,
+             National_pct    = round(100 * weighted.mean(datause_types[[y]], datause_types$SampleWeight), 1),
+             First_split     = as.character(fit$frame$var[1]),
+             Furthest_behind = clean_path(path.rpart(fit, as.integer(worst), print.it = FALSE)[[1]]),
+             Behind_pct      = round(100 * min(leaves$yval), 1),
+             Furthest_ahead  = clean_path(path.rpart(fit, as.integer(best), print.it = FALSE)[[1]]),
+             Ahead_pct       = round(100 * max(leaves$yval), 1),
+             D_index         = round(D_for(d_circumstances, datause_types[[y]]), 3))   # ESCAP method, as above
+}
+
+type_summary <- rbind(
+  run_type_tree("Account_fin", "Financial institution account",
+                "outputs/LNOB_tree_Pakistan_account_fin.png"),
+  run_type_tree("Account_mob", "Mobile money account",
+                "outputs/LNOB_tree_Pakistan_account_mob.png"))
+type_summary
+write.csv(type_summary, "outputs/LNOB_trees_by_account_type.csv", row.names = FALSE)
+```
+
+#### How my approach compares with ESCAP's methodology 
+
+I checked my work against the ESCAP working paper by Savic and Wang (2020) and the methodology of ESCAP's
+Social Protection to Leave No One Behind (SP2LNOB) tool:
+
+* **The indicator.** "Bank account" is one of ESCAP's 12 core opportunities, linked to SDG 8.10.2. The paper
+  measures it at household level with DHS and MICS data ("Does any member of this household have a bank
+  account?"), so it cannot be split by sex within a household. Findex asks each adult individually,
+  which is what lets this analysis show the gap between women and men.
+* **The tree.** The 2020 paper describes a classification tree split on entropy, with a minimum group size of
+  10% of the sample. The template and the SP2LNOB tool use a regression tree split on analysis of variance
+  (ANOVA). I followed the template, with a minimum group of 9% of the sample (and at least 49 people).
+* **The D-index and Shapley decomposition.** I used the paper's formulas and its definition of groups as
+  all combinations of the circumstances. The paper uses two-way groupings such as bottom 40% / top 60%
+  for wealth, which I also used for the D-index.
+* **Furthest behind and furthest ahead.** As in ESCAP's method, these are the final groups of the tree with
+  the lowest and highest access rates.
+
+## Step 4: Review and Narrate
+
+```{r Review}
+#If all worked out above, you are now looking at a binary regression tree or LNOB tree as we call it, as produced by rpart function and visualized by prp function in R. Please study your visualization and prepare a one-pager document (including the image) explaining your result.
+
+#Who is furthest behind in your selected indicator in your selected country?
+#What is the most important driver of inequality as shown in the tree.
+#Are there several circumstances intersecting when identifying the furthest behind?
+#What is the size of the furthest behind group in relation to the total sample.
+#Are you happy with the result? Any recommendations to make the result more robust and policy relevant.
+
+# My answers are written out below and summarised in the one-pager.
+# For reproducibility, this prints the R version and package versions I used.
+sessionInfo()
+```
+
+### Findings
+
+**Context.** In 2024, **27.3%** of adults (15+) in Pakistan had an account at a financial institution or a
+mobile money provider. My estimate from the micro data matches the World Bank's published figure exactly.
+That is the lowest rate among ESCAP economies in the Findex 2025 data and far below the South Asia
+average (77.6%, which India's high rate pulls up).
+
+**1. Who is furthest behind?** **Young women aged 15–24.** Only **4.3%** have an account
+(8 of 125 respondents.Approximate 95% CI 1.6–11.3%), one-sixth of the national average.
+The next group is **women aged 25+ in rural areas**, at **8.0%**.
+At the other end, the furthest ahead group is **men in the richest 40% with secondary or tertiary education**,
+at **68.5%**. Their rate is 16 times higher, a gap of 64 percentage points.
+
+**2. Most important driver of inequality.** **Sex.** It is the first split in the tree and it accounts
+for about 41% of total variable importance. Women's rate is 11.9%, men's is 42.3%. Every female leaf is below
+the national average. The second and third drivers are **income** (29%) and **education** (22%), and
+they work only on the male side of the tree. Age and residence matter only among women.
+The Shapley decomposition of the D-index, done the ESCAP way, gives the same ranking: sex accounts for
+**43%** of the inequality in account ownership, income for 23%, education for 22%, residence for 9% and age for 3%.
+Age explains little of the inequality overall, yet among women it separates the furthest behind group.
+That is why it matters to look at the tree's intersections and not only at overall importance.
+
+**3. Intersecting circumstances.** Yes. The furthest behind group is defined by **sex  and age**. The second
+furthest behind is **sex , age and  residence** (rural women aged 25+). The tree also shows that different
+circumstances matter for different groups:
+* for **women**, the divisions are about **life stage and place** (age, rural/urban);
+* for **men**, they are about **economic status** (income, then education).
+
+Women stay excluded even in the richest households, which is why income does not split the female branch.
+
+**4. Size of the furthest behind group.** 125 of 999 respondents (**12.5% of the sample**), or
+**13.7% of the adult population** once weighted. That is roughly one in seven Pakistani adults.
+Together, the two lowest female groups (young women, and rural women aged 25+) are **30% of adults**,
+and their account ownership is below 10%.
+
+The D-index, computed with ESCAP's method across 32 groups, is **0.32** (0.31 across the tree's seven groups).
+About 32% of existing accounts would have to be "moved" between groups to equalise coverage.
+
+**Why are young women behind?** The barrier profile points to access to the tools that accounts depend on.
+Only **17.5%** of young women aged 15–24 own a mobile phone, compared with 70% of all other adults,
+and 21% use the internet (38% of others). Among those aged 18–24, only **62%** have a national ID,
+compared with 96.5% of other adults. Among people with no account, young women cite distance (39% vs 30%)
+and lack of documents (32% vs 23%) more often than others. Lack of money is the most common reason for
+everyone (about 60%). These groups are small, so the differences are indications rather than precise estimates.
+
+**Bank accounts and mobile money tell different stories.** Both types of account reach 18.3% of adults.
+For an account at a financial institution, the first split is **education**, and the furthest behind are
+**rural women with primary education or less** (4.7%). For mobile money, the first split is **sex**, and
+the furthest behind are **women with primary education or less outside the richest 20%** (1.8%). Inequality
+is higher for mobile money (D-index 0.45) than for financial institution accounts (0.34).
+
+**5. Am I happy with the results and my recommendations.**
+Yes, the results are plausible and stable. It matches the published gender gap, sex is always the first split,
+and the furthest behind group is always female when the minimum node size changes. With smaller nodes
+(5–7%), the tree goes one level deeper and points to **rural women aged 25+ in the poorest 40%** (3.4%).
+The main limitations, and how to address them:
+
+* **Small sample.** About 1,000 respondents leave leaf estimates imprecise (the CI above). My recommendations is to re-run
+  with the 2021 Findex round to check that the pattern persists, bootstrap the tree to test the stability of
+  each split and  report confidence intervals with the tree.
+* **Richer circumstances.** Add employment / labour-force status, mobile-phone ownership and ID ownership.
+  The 2025 file has ID4D variables (fin46–fin51) and a connectivity module, and these are actionable barriers.
+  Province (Punjab, Sindh, KP, Balochistan) is not in the public file but would add a lot of policy value.
+* **Policy relevance.** The results point to gender-targeted measures rather than measures aimed at
+  low-income households in general. The barrier profile suggests where to start which is  helping young women get
+  their own mobile phone and a national ID as soon as they turn 18. Paying cash transfers to women
+  digitally, and building agent networks closer to where rural women live, would also help.
+  Bank accounts and mobile money also need different approaches. Who has a bank account depends most on
+  education, so simpler account opening and financial education would help most there. Who has a mobile
+  money account depends most on sex, so getting more women their own phones would help.
